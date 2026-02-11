@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <script>
+    window.onerror = function(msg, url, line, col, error) {
+      console.error('[SDK Worker] Global error:', msg, url, line, col, error);
+      window.parent.postMessage({ type: 'error', message: msg }, '*');
+      return false;
+    };
+    window.onunhandledrejection = function(event) {
+      console.error('[SDK Worker] Unhandled rejection:', event.reason);
+      window.parent.postMessage({ type: 'error', message: event.reason?.message || String(event.reason) }, '*');
+    };
+  </script>
+  <!-- Load snarkjs browser build first (it sets window.snarkjs) -->
+  <script src="/snarkjs.min.js"></script>
+  <!-- Then load our SDK bundle -->
+  <script src="/ghost-sdk.iife.js?v=7"></script>
+</head>
+<body>
+<script>
+  console.log('[SDK Worker] Scripts loaded');
+  console.log('[SDK Worker] snarkjs:', typeof window.snarkjs);
+  console.log('[SDK Worker] GhostSDK:', typeof window.GhostSDK);
+
+  async function init() {
+    try {
+      console.log('[SDK Worker] Starting WASM init...');
+      const result = await window.GhostSDK.init();
+      console.log('[SDK Worker] WASM init complete:', result);
+      window.parent.postMessage({ type: 'ready' }, '*');
+    } catch (err) {
+      console.error('[SDK Worker] Init error:', err);
+      window.parent.postMessage({ type: 'error', message: err.message || String(err) }, '*');
+    }
+  }
+
+  window.addEventListener('message', async (e) => {
+    if (!e.data || !e.data.type) return;
+
+    const { type, params } = e.data;
+    console.log('[SDK Worker] Received message:', type);
+
+    if (type === 'deposit') {
+      try {
+        window.parent.postMessage({ type: 'progress', phase: 'proving', id: params.id }, '*');
+        console.log('[SDK Worker] Starting deposit...');
+        console.log('[SDK Worker] Deposit params.amount:', params.amount, 'lamports (', params.amount / 1e9, 'SOL)');
+        console.log('[SDK Worker] Deposit params.signer:', params.signer);
+
+        // Support signer parameter for ephemeral wallet deposits
+        // signer = source of funds, publicKey = encryption/commitment owner
+        // Convert signer string to PublicKey object if provided
+        const sdkParams = { ...params };
+        if (params.signer && typeof params.signer === 'string') {
+          console.log('[SDK Worker] Converting signer to PublicKey:', params.signer);
+          sdkParams.signer = new window.GhostSDK.PublicKey(params.signer);
+        }
+
+        console.log('[SDK Worker] Calling GhostSDK.deposit with sdkParams:', JSON.stringify({
+          ...sdkParams,
+          signatureHex: sdkParams.signatureHex?.slice(0, 20) + '...'  // truncate for logging
+        }));
+        const result = await window.GhostSDK.deposit(sdkParams, async (txBase64) => {
+          console.log('[SDK Worker] Requesting signature...');
+          return new Promise((resolve) => {
+            window.parent.postMessage({ type: 'sign', tx: txBase64, id: params.id }, '*');
+
+            const handler = (evt) => {
+              if (evt.data && evt.data.type === 'signed' && evt.data.id === params.id) {
+                window.removeEventListener('message', handler);
+                console.log('[SDK Worker] Got signature');
+                resolve(evt.data.tx);
+              }
+            };
+            window.addEventListener('message', handler);
+          });
+        });
+
+        console.log('[SDK Worker] Deposit result:', result);
+        window.parent.postMessage({ type: 'result', success: true, data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] Deposit error:', err);
+        window.parent.postMessage({ type: 'result', success: false, error: err.message || String(err), id: params.id }, '*');
+      }
+    } else if (type === 'withdraw') {
+      try {
+        window.parent.postMessage({ type: 'progress', phase: 'proving', id: params.id }, '*');
+        const result = await window.GhostSDK.withdraw(params);
+        window.parent.postMessage({ type: 'result', success: true, data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] Withdraw error:', err);
+        window.parent.postMessage({ type: 'result', success: false, error: err.message || String(err), id: params.id }, '*');
+      }
+    } else if (type === 'balance') {
+      try {
+        console.log('[SDK Worker] Getting balance...');
+        const result = await window.GhostSDK.getBalance(params);
+        console.log('[SDK Worker] Balance result:', result);
+        window.parent.postMessage({ type: 'balance-result', data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] Balance error:', err);
+        window.parent.postMessage({ type: 'balance-result', error: err.message || String(err), id: params.id }, '*');
+      }
+    } else if (type === 'depositSPL') {
+      try {
+        window.parent.postMessage({ type: 'progress', phase: 'proving', id: params.id }, '*');
+        console.log('[SDK Worker] Starting SPL deposit for mint:', params.mintAddress);
+
+        // Support signer parameter for ephemeral wallet deposits
+        // signer = source of tokens, publicKey = encryption/commitment owner
+        // Convert signer string to PublicKey object if provided
+        const sdkParams = { ...params };
+        if (params.signer && typeof params.signer === 'string') {
+          console.log('[SDK Worker] Converting signer to PublicKey:', params.signer);
+          sdkParams.signer = new window.GhostSDK.PublicKey(params.signer);
+        }
+
+        const result = await window.GhostSDK.depositSPL(sdkParams, async (txBase64) => {
+          console.log('[SDK Worker] Requesting signature for SPL deposit...');
+          return new Promise((resolve) => {
+            window.parent.postMessage({ type: 'sign', tx: txBase64, id: params.id }, '*');
+
+            const handler = (evt) => {
+              if (evt.data && evt.data.type === 'signed' && evt.data.id === params.id) {
+                window.removeEventListener('message', handler);
+                console.log('[SDK Worker] Got signature for SPL deposit');
+                resolve(evt.data.tx);
+              }
+            };
+            window.addEventListener('message', handler);
+          });
+        });
+
+        console.log('[SDK Worker] SPL Deposit result:', result);
+        window.parent.postMessage({ type: 'result', success: true, data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] SPL Deposit error:', err);
+        window.parent.postMessage({ type: 'result', success: false, error: err.message || String(err), id: params.id }, '*');
+      }
+    } else if (type === 'withdrawSPL') {
+      try {
+        window.parent.postMessage({ type: 'progress', phase: 'proving', id: params.id }, '*');
+        console.log('[SDK Worker] Starting SPL withdraw for mint:', params.mintAddress);
+        const result = await window.GhostSDK.withdrawSPL(params);
+        console.log('[SDK Worker] SPL Withdraw result:', result);
+        window.parent.postMessage({ type: 'result', success: true, data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] SPL Withdraw error:', err);
+        window.parent.postMessage({ type: 'result', success: false, error: err.message || String(err), id: params.id }, '*');
+      }
+    } else if (type === 'balanceSPL') {
+      try {
+        console.log('[SDK Worker] Getting SPL balance for mint:', params.mintAddress);
+        const result = await window.GhostSDK.getBalanceSPL(params);
+        console.log('[SDK Worker] SPL Balance result:', result);
+        window.parent.postMessage({ type: 'balance-result', data: result, id: params.id }, '*');
+      } catch (err) {
+        console.error('[SDK Worker] SPL Balance error:', err);
+        window.parent.postMessage({ type: 'balance-result', error: err.message || String(err), id: params.id }, '*');
+      }
+    }
+  });
+
+  if (window.GhostSDK && window.snarkjs) {
+    init();
+  } else {
+    const missing = [];
+    if (!window.GhostSDK) missing.push('GhostSDK');
+    if (!window.snarkjs) missing.push('snarkjs');
+    console.error('[SDK Worker] Missing:', missing.join(', '));
+    window.parent.postMessage({ type: 'error', message: 'Failed to load: ' + missing.join(', ') }, '*');
+  }
+</script>
+</body>
+</html>

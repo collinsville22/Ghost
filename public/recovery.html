@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ghost Ephemeral Wallet Recovery</title>
+  <style>
+    body {
+      font-family: 'Courier New', monospace;
+      max-width: 1000px;
+      margin: 50px auto;
+      padding: 20px;
+      background: #0c0a09;
+      color: #fafaf9;
+    }
+    h1 {
+      border-bottom: 3px solid #fafaf9;
+      padding-bottom: 10px;
+    }
+    .section {
+      background: #1c1917;
+      border: 2px solid #fafaf9;
+      padding: 20px;
+      margin: 20px 0;
+    }
+    button {
+      background: #fafaf9;
+      color: #0c0a09;
+      border: none;
+      padding: 15px 30px;
+      font-family: 'Courier New', monospace;
+      font-weight: bold;
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      font-size: 14px;
+      margin: 5px;
+    }
+    button:hover {
+      background: #e7e5e4;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    #log {
+      background: #0c0a09;
+      border: 1px solid #44403c;
+      padding: 15px;
+      margin: 20px 0;
+      font-size: 12px;
+      max-height: 400px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+    .success { color: #16a34a; }
+    .error { color: #dc2626; }
+    .warning { color: #f59e0b; }
+    .info { color: #3b82f6; }
+  </style>
+</head>
+<body>
+  <h1>🔐 GHOST EPHEMERAL WALLET RECOVERY</h1>
+
+  <div class="section">
+    <h2>Step 1: Connect Wallet</h2>
+    <button id="connectBtn" onclick="connectWallet()">Connect Phantom</button>
+    <p id="walletStatus">Not connected</p>
+  </div>
+
+  <div class="section">
+    <h2>Step 2: Scan & Export Private Keys</h2>
+    <p>This will derive all ephemeral private keys using your Phantom wallet's signing.</p>
+    <button id="scanBtn" onclick="scanAndExport()" disabled>Scan & Export Keys</button>
+  </div>
+
+  <div class="section">
+    <h2>Recovery Log</h2>
+    <div id="log"></div>
+  </div>
+
+  <script src="https://unpkg.com/@solana/web3.js@latest/lib/index.iife.min.js"></script>
+  <script>
+    const { Connection, Keypair, PublicKey } = solanaWeb3;
+
+    let provider = null;
+    let connection = null;
+
+    function log(msg, type = 'info') {
+      const logEl = document.getElementById('log');
+      const timestamp = new Date().toLocaleTimeString();
+      const className = type;
+      logEl.innerHTML += `<span class="${className}">[${timestamp}] ${msg}</span>\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function connectWallet() {
+      try {
+        if (!window.solana) {
+          log('Phantom wallet not found! Install Phantom extension.', 'error');
+          return;
+        }
+
+        provider = window.solana;
+        await provider.connect();
+        connection = new Connection('https://api.mainnet-beta.solana.com', 'confirmed');
+
+        const pubkey = provider.publicKey.toString();
+        document.getElementById('walletStatus').textContent = `Connected: ${pubkey}`;
+        document.getElementById('scanBtn').disabled = false;
+        log(`✅ Connected to wallet: ${pubkey}`, 'success');
+      } catch (err) {
+        log(`❌ Connection failed: ${err.message}`, 'error');
+      }
+    }
+
+    function createHash(data) {
+      return crypto.subtle.digest('SHA-256', data);
+    }
+
+    async function deriveEphemeralKeypair(nonce, marketId, amount, isYes, expectedPubkey) {
+      const side = isYes ? 'yes' : 'no';
+
+      // Try different amount formats (same as browser code)
+      const amountFormats = [
+        amount,                      // As number
+        String(amount),              // As string
+        Number(amount).toFixed(2),   // Two decimals
+        Number(amount).toFixed(1),   // One decimal
+      ];
+
+      log(`  Trying to match: ${expectedPubkey}`, 'info');
+      log(`  Data: nonce=${nonce}, marketId=${marketId}, amount=${amount}, side=${side}`, 'info');
+
+      for (const amtStr of amountFormats) {
+        // CORRECT format: Ghost:predict:{marketId}:{side}:{amount}:{nonce}
+        const message = `Ghost:predict:${marketId}:${side}:${amtStr}:${nonce}`;
+        log(`  Trying message: ${message}`, 'info');
+        const messageBytes = new TextEncoder().encode(message);
+
+        // Sign with Phantom wallet
+        const signature = await provider.signMessage(messageBytes, 'utf8');
+
+        // CRITICAL: Hash the signature with SHA-256 before using as seed
+        const signatureBuffer = new Uint8Array(signature.signature).buffer;
+        const hashBuffer = await crypto.subtle.digest('SHA-256', signatureBuffer);
+        const seed = new Uint8Array(hashBuffer).slice(0, 32);
+
+        const ephemeralKeypair = Keypair.fromSeed(seed);
+
+        const derived = ephemeralKeypair.publicKey.toString();
+        log(`  Derived: ${derived} (${derived === expectedPubkey ? 'MATCH' : 'no match'})`, 'info');
+
+        // Check if this format produces the correct pubkey
+        if (derived === expectedPubkey) {
+          return { keypair: ephemeralKeypair, message, amtStr };
+        }
+      }
+
+      // No format matched
+      return null;
+    }
+
+    async function scanAndExport() {
+      log('🔍 Scanning localStorage for ephemeral wallets...', 'info');
+
+      const operations = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith('ghost_predict_') && !key.includes('_recovered')) {
+          try {
+            const data = JSON.parse(localStorage.getItem(key));
+            if (data.nonce && data.ephemeralPubkey && data.marketId) {
+              operations.push(data);
+            }
+          } catch {}
+        }
+      }
+
+      log(`Found ${operations.length} operations`, 'info');
+
+      if (operations.length === 0) {
+        log('No operations found!', 'warning');
+        return;
+      }
+
+      const results = [];
+      let matched = 0;
+      let failed = 0;
+
+      for (let i = 0; i < operations.length; i++) {
+        const op = operations[i];
+
+        if (!op.nonce) {
+          log(`[${i+1}/${operations.length}] Skipping (no nonce): ${op.ephemeralPubkey}`, 'warning');
+          failed++;
+          continue;
+        }
+
+        try {
+          log(`[${i+1}/${operations.length}] Deriving: ${op.ephemeralPubkey.substring(0, 8)}...`, 'info');
+
+          const result = await deriveEphemeralKeypair(
+            op.nonce,
+            op.marketId,
+            op.amount,
+            op.isYes,
+            op.ephemeralPubkey
+          );
+
+          if (!result) {
+            log(`  ❌ MISMATCH! Could not derive matching keypair with any amount format`, 'error');
+            failed++;
+            continue;
+          }
+
+          const { keypair, message, amtStr } = result;
+          const derivedPubkey = keypair.publicKey.toString();
+
+          if (derivedPubkey === op.ephemeralPubkey) {
+            log(`  ✅ MATCH! Pubkey: ${derivedPubkey}`, 'success');
+
+            // Convert secret key to base58
+            const bs58SecretKey = btoa(String.fromCharCode(...keypair.secretKey))
+              .replace(/\+/g, '-')
+              .replace(/\//g, '_')
+              .replace(/=/g, '');
+
+            results.push({
+              ephemeralPubkey: derivedPubkey,
+              secretKey: Array.from(keypair.secretKey),
+              nonce: op.nonce,
+              marketId: op.marketId,
+              amount: amtStr,
+              isYes: op.isYes,
+              message: message
+            });
+
+            matched++;
+          } else {
+            log(`  ❌ MISMATCH! Expected: ${op.ephemeralPubkey}, Got: ${derivedPubkey}`, 'error');
+            failed++;
+          }
+
+          // Small delay to avoid rate limiting
+          await new Promise(r => setTimeout(r, 200));
+
+        } catch (err) {
+          log(`  ❌ Error: ${err.message}`, 'error');
+          failed++;
+        }
+      }
+
+      log(`\n═════════════════════════════════════`, 'info');
+      log(`SCAN COMPLETE`, 'success');
+      log(`Total: ${operations.length} | Matched: ${matched} | Failed: ${failed}`, 'info');
+      log(`═════════════════════════════════════\n`, 'info');
+
+      if (results.length > 0) {
+        log(`📋 Copying ${results.length} private keys to clipboard...`, 'info');
+
+        const exportData = JSON.stringify(results, null, 2);
+
+        try {
+          await navigator.clipboard.writeText(exportData);
+          log(`✅ Private keys copied to clipboard!`, 'success');
+          log(`\nPaste this into the recovery script's EPHEMERAL_KEYS array`, 'info');
+        } catch {
+          log(`\n${exportData}`, 'info');
+          log(`\n⚠️ Could not auto-copy. Please copy the JSON above manually.`, 'warning');
+        }
+      }
+    }
+
+    // Auto-connect and scan on page load
+    window.addEventListener('load', async () => {
+      log('🚀 Auto-starting recovery...', 'info');
+
+      // Wait a bit for page to fully load
+      await new Promise(r => setTimeout(r, 1000));
+
+      // Auto-connect
+      if (window.solana) {
+        await connectWallet();
+
+        // Auto-scan after connection
+        await new Promise(r => setTimeout(r, 1000));
+        await scanAndExport();
+      } else {
+        log('❌ Phantom wallet not found! Install Phantom extension.', 'error');
+      }
+    });
+  </script>
+</body>
+</html>
